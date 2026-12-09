@@ -18,10 +18,25 @@ cryptsetup 2:2.8.9-1) to Fedora. The port was started from
 
 [debian]: https://salsa.debian.org/cryptsetup-team/cryptsetup/-/tree/debian/latest/debian/scripts/suspend
 
+## Installing
+
+Builds for Fedora 43, 44, 45 and rawhide (x86_64 and aarch64) are in the
+[besendorf/cryptsetup-suspend](https://copr.fedorainfracloud.org/coprs/besendorf/cryptsetup-suspend/)
+Copr repository:
+
+```sh
+sudo dnf copr enable besendorf/cryptsetup-suspend
+sudo dnf install cryptsetup-suspend
+```
+
+Copr is not part of Fedora itself; the package isn't in the official
+Fedora repositories yet. To build it yourself, see "Building". aarch64
+builds are compiled but haven't been tested.
+
 ## Usage
 
-Install the package (see "Building") and suspend as usual: from the
-desktop, by closing the lid or with `systemctl suspend`. On wakeup the
+Install the package and suspend as usual: from the desktop, by closing the
+lid or with `systemctl suspend`. On wakeup the
 screen switches to virtual terminal 8 and asks for the passphrase of each
 suspended LUKS device. Devices with a key file in `/etc/crypttab` are
 resumed with it, without a prompt (unless `/`, `/usr` or the key file is
