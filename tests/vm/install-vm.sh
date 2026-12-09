@@ -1,7 +1,8 @@
 #!/bin/sh
 # Install a Fedora test VM for cryptsetup-suspend from the netinstall kernel
 # with a kickstart. The root filesystem is on LUKS2: btrfs (the Fedora
-# default), LVM, or thin LVM (like Qubes OS dom0), chosen with LAYOUT.
+# default), LVM, or thin LVM (also used by Qubes OS dom0), chosen with
+# LAYOUT.
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright © 2026 Janik Besendorf <janik@besendorf.org>

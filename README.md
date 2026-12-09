@@ -5,13 +5,33 @@ volume keys from memory, and ask for the passphrases on wakeup. This protects
 the keys against attacks that read the memory of a suspended machine
 (cold-boot and DMA attacks).
 
+It's meant for any Fedora system with LUKS-encrypted disks. It was tested
+in Fedora 45 VMs with the default Workstation layout (btrfs on LUKS), thin
+LVM on LUKS, additional LUKS disks (with a passphrase or a key file) and a
+LUKS container file, with GNOME, with Xfce and without a desktop (see
+"Testing in a VM"). It hasn't been tested on real hardware yet. Qubes OS
+dom0, which is based on Fedora, is another target (see "Qubes OS").
+
 This is a port of Debian's [`cryptsetup-suspend`][debian] package (Debian
-cryptsetup 2:2.8.9-1) to Fedora, as proposed in
+cryptsetup 2:2.8.9-1) to Fedora. The port was started from
 [QubesOS/qubes-issues#2890](https://github.com/QubesOS/qubes-issues/issues/2890).
-The plan from that discussion is to get it into Fedora first, then adjust it
-for Qubes OS dom0.
 
 [debian]: https://salsa.debian.org/cryptsetup-team/cryptsetup/-/tree/debian/latest/debian/scripts/suspend
+
+## Usage
+
+Install the package (see "Building") and suspend as usual: from the
+desktop, by closing the lid or with `systemctl suspend`. On wakeup the
+screen switches to virtual terminal 8 and asks for the passphrase of each
+suspended LUKS device. Devices with a key file in `/etc/crypttab` are
+resumed with it, without a prompt (unless `/`, `/usr` or the key file is
+stored on that device). Then the display returns to the desktop.
+
+The desktop's own lock screen still comes up after that, so you may have to
+unlock twice. To skip it, set `UNLOCK_SESSIONS="true"` in
+`/etc/cryptsetup-suspend.conf`; the wrapper then unlocks all sessions after
+resume (`loginctl unlock-sessions`). This was tested with GNOME and
+xfce4-screensaver.
 
 ## How it works
 
@@ -97,11 +117,13 @@ Build dependencies: a C compiler, `make`, `pkg-config` and
 `cryptsetup-devel`. Runtime dependencies: `cryptsetup`, `kbd` (for `openvt`),
 `util-linux`, `glibc-common` (for `ldd`), `kmod` and systemd.
 
-To build the RPM:
+To build and install the RPM on Fedora (needs `rpm-build` besides the build
+dependencies):
 
 ```sh
 make dist
 rpmbuild -ta cryptsetup-suspend-0.1.0.tar.gz
+sudo dnf install ~/rpmbuild/RPMS/x86_64/cryptsetup-suspend-0.1.0-1.fc*.x86_64.rpm
 ```
 
 ## Testing in a VM
@@ -110,17 +132,17 @@ rpmbuild -ta cryptsetup-suspend-0.1.0.tar.gz
 
 - `install-vm.sh WORKDIR [RELEASE]` installs Fedora (default 45) from the
   netinstall kernel with a kickstart, with the root filesystem on LUKS2:
-  btrfs (the default), or `LAYOUT=lvm` or `LAYOUT=thinp` (thin LVM, like
-  Qubes OS dom0). It generates a random LUKS passphrase and an SSH key for
-  root in `WORKDIR`.
+  btrfs (the default, as on Fedora Workstation), or `LAYOUT=lvm` or
+  `LAYOUT=thinp` (thin LVM, which Qubes OS dom0 also uses). It generates a
+  random LUKS passphrase and an SSH key for root in `WORKDIR`.
 - `vm.py --dir WORKDIR …` boots the VM (unlocking LUKS over the serial
   console), runs commands over SSH, waits for the guest to suspend, wakes it
   up, types on its keyboard, takes screenshots and dumps the guest memory to
   look for volume keys. To run several VMs at once, put a different SSH port
   into `WORKDIR/ssh-port`.
-- `setup-desktop.sh WORKDIR gnome|xfce` installs GNOME with GDM (like
-  Fedora Workstation) or Xfce with LightDM (like Qubes OS dom0) and logs a
-  user in automatically.
+- `setup-desktop.sh WORKDIR gnome|xfce` installs GNOME with GDM (as on
+  Fedora Workstation) or Xfce with LightDM (as in Fedora's Xfce spin and
+  Qubes OS dom0) and logs a user in automatically.
 - `run-test.sh WORKDIR SRCDIR` runs the whole test. `EXTRA_DEVICES=y` adds
   three LUKS devices (passphrase on a second disk, key file in
   `/etc/crypttab`, container file on the root filesystem); `DESKTOP=y`
@@ -159,7 +181,6 @@ Further runs on the same day, all passed, `rpmlint` clean:
 - `DESKTOP=y` with GNOME/GDM (Wayland, btrfs, 4 GB): the display returned
   to the session's VT. The session was locked after resume by default and
   unlocked with `UNLOCK_SESSIONS="true"`.
-
 - `DESKTOP=y` with Xfce/LightDM (X11, thin LVM, xfce4-screensaver 4.20 with
   its default settings): the display returned to the session's VT. The
   screen was locked after resume by default and unlocked with
@@ -233,8 +254,9 @@ judge of a contribution.
 
 ## Qubes OS
 
-The goal is to get the package into Fedora first and then into Qubes OS
-dom0 ([QubesOS/qubes-issues#2890](https://github.com/QubesOS/qubes-issues/issues/2890)).
+Qubes OS dom0 is based on Fedora, so the same package is meant to be used
+there too
+([QubesOS/qubes-issues#2890](https://github.com/QubesOS/qubes-issues/issues/2890)).
 Qubes OS takes community packages through its
 [contributed packages][qubes-contrib] process: the code lives in a GitHub
 repository that the QubesOS-contrib organization forks, commits and tags

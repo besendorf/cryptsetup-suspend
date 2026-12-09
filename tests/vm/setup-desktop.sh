@@ -2,8 +2,8 @@
 # Install a desktop in a test VM and log the user "tester" in automatically,
 # for run-test.sh DESKTOP=y.
 #
-#   gnome: GNOME with GDM (like Fedora Workstation)
-#   xfce:  Xfce with LightDM (like Qubes OS dom0)
+#   gnome: GNOME with GDM (as on Fedora Workstation)
+#   xfce:  Xfce with LightDM (as in Fedora's Xfce spin and Qubes OS dom0)
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright © 2026 Janik Besendorf <janik@besendorf.org>
