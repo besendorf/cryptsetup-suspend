@@ -213,12 +213,12 @@ QEMU notes:
   default btrfs layout): `luksSuspend` freezes that filesystem from
   userspace, and the kernel's suspend code calls `filesystems_thaw()` even
   when `freeze_filesystems` is off. The kernel refuses that thaw, so the
-  filesystem stays frozen until `luksResume`. This is not reported
-  upstream yet. With LVM on LUKS there
-  is no warning: `luksSuspend` only freezes a filesystem on the LUKS device
-  itself, so filesystems on logical volumes aren't frozen. They're synced
-  before the devices are suspended, and the kernel freezes the tasks and
-  writeback workers that could write to them.
+  filesystem stays frozen until `luksResume`. A fix is already in the
+  Linux VFS tree, so the warning should go away with a later kernel
+  release. With LVM on LUKS there is no warning: `luksSuspend` only freezes
+  a filesystem on the LUKS device itself, so filesystems on logical volumes
+  aren't frozen. They're synced before the devices are suspended, and the
+  kernel freezes the tasks and writeback workers that could write to them.
 - FIPS mode is untested: the chroot doesn't contain OpenSSL's FIPS provider.
 - Device names with whitespace aren't supported (crypttab doesn't allow them
   either).
