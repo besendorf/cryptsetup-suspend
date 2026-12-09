@@ -1,0 +1,169 @@
+.\" cryptsetup-suspend(7)
+.\"
+.\" Based on debian/doc/cryptsetup-suspend.xml from the Debian cryptsetup
+.\" package, written by Jonas Meurer <jonas@freesources.org> in December 2019.
+.\" Adapted for the Fedora port with AI assistance.
+.\" Assisted-by: Claude Opus 5.5
+.\"
+.\" SPDX-License-Identifier: GPL-2.0-or-later
+.TH CRYPTSETUP-SUSPEND 7 2026-12-09 "cryptsetup-suspend 0.1.0" "cryptsetup-suspend"
+.SH NAME
+cryptsetup-suspend \- automatically suspend LUKS devices on system suspend
+.SH DESCRIPTION
+.B cryptsetup-suspend
+brings support to automatically suspend LUKS devices before entering
+system suspend mode.
+Suspending a LUKS device wipes its volume key from memory.
+At system resume time, the passphrases are asked for on virtual terminal 8
+and the devices are resumed.
+.PP
+The feature is enabled automatically by installing the
+.B cryptsetup-suspend
+package: it ships a drop-in for
+.B systemd-suspend.service
+that replaces
+.BR systemd-sleep (8).
+No further configuration is required.
+It applies to
+.B systemctl suspend
+and to everything that suspends the system through
+.BR systemd-logind (8),
+for instance closing the lid.
+It doesn't apply to hibernation, hybrid sleep or suspend-then-hibernate.
+.PP
+All active LUKS1 and LUKS2 devices are suspended, whether they were unlocked
+from
+.BR crypttab (5),
+from the kernel command line or by hand.
+A device that has a key file on the root filesystem in
+.I /etc/crypttab
+is resumed with that key file once the root filesystem is available again;
+all other devices are resumed with a passphrase.
+.SH SECURITY ASPECTS
+Suspending LUKS devices basically means to remove the corresponding
+encryption keys from system memory.
+This protects against all sort of attacks that try to read out the memory
+from a suspended system, like for example cold-boot attacks.
+.PP
+.B cryptsetup-suspend
+protects
+.I only
+the encryption keys of your LUKS devices against being read from the memory.
+Most likely there's more sensitive data in system memory, be it other kinds
+of private keys (e.g. OpenPGP, OpenSSH) or any kind of documents with
+sensitive content.
+.PP
+Keys of other dm-crypt devices (plain dm-crypt, TrueCrypt, BitLocker) and
+of devices that are already suspended stay in memory.
+A warning is logged for them.
+.SH LIMITATIONS
+.IP \(bu 2
+The
+.B cryptsetup-suspend
+feature is limited to LUKS devices and doesn't work with
+.I plain dm-crypt
+or
+.I tcrypt
+devices.
+.IP \(bu 2
+Resuming only supports passphrases and key files.
+Devices that are normally unlocked with a TPM2, FIDO2 or PKCS#11 token
+(see
+.BR systemd-cryptenroll (1))
+need a passphrase keyslot, which is asked for on resume.
+.IP \(bu 2
+The passphrase prompt needs a virtual terminal.
+On systems without one (for instance with only a serial console), override
+.B ExecStart=
+of
+.B systemd-suspend.service
+in a drop-in of your own.
+.IP \(bu 2
+Firmware that drivers request while the system resumes can't be read from a
+suspended root filesystem.
+.IP \(bu 2
+Device names containing whitespace are not supported.
+.SH CONFIGURATION
+The file
+.I @SYSCONFDIR@/cryptsetup-suspend.conf
+is sourced by a shell script; it should only be writable by root.
+It knows the following setting:
+.TP
+.BR UNLOCK_SESSIONS= \(dqfalse\(dq
+If set to
+.BR \(dqtrue\(dq ,
+run
+.B loginctl unlock-sessions
+after resume, so the passphrase prompt is the only one.
+.PP
+Executables in
+.I @SYSTEMDUTILDIR@/system-sleep/
+are run before and after suspend, with the same arguments and environment
+as
+.BR systemd-sleep (8)
+passes them.
+.SH INTERNALS
+.B cryptsetup-suspend
+consists of three parts:
+.TP
+.B cryptsetup-suspend
+A C program that takes a list of LUKS devices as arguments, suspends them
+via
+.IR luksSuspend ,
+and suspends the system afterwards.
+With
+.BR \-\-resume ,
+it asks for the passphrases after wakeup and resumes the devices.
+.TP
+.B cryptsetup-suspend-wrapper
+A shell wrapper script which works the following way:
+.RS
+.IP 1. 4
+Find the active LUKS devices in sysfs and sort them, so that devices
+stacked on other LUKS devices come first.
+.IP 2. 4
+Set up a minimal chroot on a ramfs in
+.IR /run/cryptsetup-suspend ,
+containing only the
+.B cryptsetup-suspend
+program and its libraries.
+.IP 3. 4
+Run the pre-suspend scripts and freeze all cgroups (except its own).
+.IP 4. 4
+Run
+.B cryptsetup-suspend \-\-resume
+in the chroot.
+.IP 5. 4
+Resume the devices with a key file on the root filesystem outside the
+chroot.
+.IP 6. 4
+Thaw the cgroups, run the post-suspend scripts and remove the chroot.
+.RE
+.TP
+.B systemd-suspend.service.d/cryptsetup-suspend.conf
+A systemd drop-in that overrides
+.B ExecStart=
+of
+.B systemd-suspend.service
+so that it runs
+.B cryptsetup-suspend-wrapper
+on virtual terminal 8 using
+.BR openvt (1).
+.SH FILES
+.TP
+.I @SYSCONFDIR@/cryptsetup-suspend.conf
+Configuration file.
+.TP
+.I @LIBEXECDIR@/
+The program and the wrapper script.
+.SH SEE ALSO
+.BR cryptsetup (8),
+.BR crypttab (5),
+.BR systemd-suspend.service (8),
+.BR openvt (1)
+.SH AUTHORS
+The Debian version of
+.B cryptsetup-suspend
+was written by Guilhem Moulin, Jonas Meurer and Tim.
+This manual page was written by Jonas Meurer in December 2019 and adapted
+for Fedora by Janik Besendorf in 2026.

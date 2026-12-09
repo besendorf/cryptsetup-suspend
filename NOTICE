@@ -1,0 +1,59 @@
+cryptsetup-suspend for Fedora
+=============================
+
+This is a port of the cryptsetup-suspend binary package of the Debian
+cryptsetup source package, as of version 2:2.8.9-1:
+https://salsa.debian.org/cryptsetup-team/cryptsetup/-/tree/debian/latest/debian/scripts/suspend
+
+The project was started at https://salsa.debian.org/mejo/cryptsetup-suspend
+and presented at FOSDEM 2020:
+https://fosdem.org/2020/schedule/event/dip_close_lid_encrypt/
+
+Files and their origin
+----------------------
+
+src/cryptsetup-suspend.c
+  From debian/scripts/suspend/cryptsetup-suspend.c
+  Copyright © 2018      Guilhem Moulin <guilhem@debian.org>
+            © 2018-2020 Jonas Meurer <jonas@freesources.org>
+            © 2026      Janik Besendorf <janik@besendorf.org>
+  License: GPL-3.0-or-later
+
+src/cryptsetup-suspend-wrapper.in
+  From debian/scripts/suspend/cryptsetup-suspend-wrapper
+  Copyright © 2019-2020 Tim <tim@systemli.org>
+            © 2019-2020 Jonas Meurer <jonas@freesources.org>
+            © 2020-2022 Guilhem Moulin <guilhem@debian.org>
+            © 2026      Janik Besendorf <janik@besendorf.org>
+  License: GPL-2.0-or-later (as stated in the file; debian/copyright
+  lists GPL-3+ for it)
+
+systemd/cryptsetup-suspend.conf.in, cryptsetup-suspend.conf
+  From debian/scripts/suspend/systemd/cryptsetup-suspend.conf and
+  debian/scripts/suspend/suspend.conf
+  License: GPL-2.0-or-later (debian/*)
+
+man/cryptsetup-suspend.7.in
+  Converted from debian/doc/cryptsetup-suspend.xml, written by
+  Jonas Meurer <jonas@freesources.org>
+  License: GPL-2.0-or-later (debian/*)
+
+Makefile, cryptsetup-suspend.spec, tests/, README.md
+  Copyright © 2026 Janik Besendorf <janik@besendorf.org>
+  License: GPL-3.0-or-later
+
+LICENSES/GPL-2.0-or-later.txt
+  The GPL version 2 as published at
+  https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+LICENSES/GPL-3.0-or-later.txt
+  The GPL version 3 from the SPDX license list
+
+AI assistance
+-------------
+
+The Fedora port (the changes to the files above and the new files) was
+written with AI assistance, in line with the Fedora AI-Assisted
+Contributions Policy:
+https://docs.fedoraproject.org/en-US/council/policy/ai-contribution-policy/
+
+Assisted-by: Claude Opus 5.5

@@ -1,0 +1,17 @@
+# Drop-in for systemd-suspend.service, installed by cryptsetup-suspend.
+# See cryptsetup-suspend(7).
+# Fedora changes: Assisted-by: Claude Opus 5.5
+[Service]
+# Protect against OOM killer. luksResume with Argon2 needs a lot of memory
+OOMScoreAdjust=-1000
+# Give us higher priority
+Nice=-10
+# Keep the mounts of the temporary chroot out of the host's mount namespace;
+# they also go away with the namespace if the wrapper gets killed
+PrivateMounts=yes
+# override ExecStart of systemd-suspend.service
+ExecStart=
+# use VT 8 as workaround for https://gitlab.gnome.org/GNOME/gdm/issues/527
+# XXX on systems specifying the console= kernel parameter (such as a serial
+# port) we should probably honor it
+ExecStart=@OPENVT@ -ws -c8 -- @LIBEXECDIR@/cryptsetup-suspend-wrapper

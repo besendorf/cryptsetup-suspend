@@ -1,0 +1,484 @@
+#!/bin/sh
+
+# Wrapper for cryptsetup-suspend(7)
+#
+# Copyright © 2019-2020 Tim <tim@systemli.org>
+#           © 2019-2020 Jonas Meurer <jonas@freesources.org>
+#           © 2020-2022 Guilhem Moulin <guilhem@debian.org>
+#           © 2026      Janik Besendorf <janik@besendorf.org>
+#
+# Based on debian/scripts/suspend/cryptsetup-suspend-wrapper from the Debian
+# cryptsetup package. The Fedora port (minimal chroot instead of the
+# initramfs-tools image, device discovery from sysfs instead of the Debian
+# crypttab helpers) was written with AI assistance.
+# Assisted-by: Claude Opus 5.5
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+set -ue
+PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+umask 0022
+
+SUSPEND_BIN="@LIBEXECDIR@/cryptsetup-suspend"
+SYSTEMD_SLEEP_BIN="@SYSTEMDUTILDIR@/systemd-sleep"
+CONFIG_FILE="@SYSCONFDIR@/cryptsetup-suspend.conf"
+CRYPTTAB="@SYSCONFDIR@/crypttab"
+CHROOT_DIR="/run/cryptsetup-suspend"
+SYSTEM_SLEEP_PATH="@SYSTEMDUTILDIR@/system-sleep"
+
+read_config() {
+    # define defaults
+    UNLOCK_SESSIONS="false"
+
+    # read config file if it exists
+    # shellcheck source=/dev/null
+    if [ -f "$CONFIG_FILE" ]; then
+        . "$CONFIG_FILE"
+    fi
+}
+
+log() {
+    # arg1: priority, arg2: message
+    echo "$2" | systemd-cat -t cryptsetup-suspend -p "$1" || true
+    echo "$2" >&2
+}
+
+log_error() {
+    log err "Error: $1"
+}
+
+# run_dir ARGS...
+# Run all executable scripts in directory SYSTEM_SLEEP_PATH with arguments ARGS
+# mimic systemd behavior: failures are logged, not fatal
+run_dir() {
+    local p
+    [ -d "$SYSTEM_SLEEP_PATH" ] || return 0
+    for p in "$SYSTEM_SLEEP_PATH"/*; do
+        if [ -f "$p" ] && [ -x "$p" ]; then
+            SYSTEMD_SLEEP_ACTION=suspend "$p" "$@" || \
+                log warning "$p $* failed with status $?"
+        fi
+    done
+    return 0
+}
+
+# is_luks KERNELNAME
+# Succeeds if KERNELNAME (e.g. dm-0) is an active LUKS dm-crypt mapping
+is_luks() {
+    local uuid
+    read -r uuid 2>/dev/null <"/sys/block/$1/dm/uuid" || return 1
+    case "$uuid" in
+        CRYPT-LUKS1-*|CRYPT-LUKS2-*) return 0;;
+    esac
+    return 1
+}
+
+# luks_below SYSFSDIR
+# Print the number of LUKS devices the block device SYSFSDIR is stacked on
+luks_below() {
+    local s n=0 f
+    for s in "$1"/slaves/*; do
+        [ -e "$s" ] || continue
+        if is_luks "${s##*/}"; then
+            n=$((n+1))
+        fi
+        n=$((n + $(luks_below "$s")))
+    done
+    # a loop device depends on the devices holding its backing file, e.g.
+    # a LUKS container file on an encrypted root filesystem
+    if [ -r "$1/loop/backing_file" ]; then
+        read -r f <"$1/loop/backing_file"
+        for s in $(stack_of "$f"); do
+            if is_luks "$s"; then
+                n=$((n+1))
+            fi
+        done
+    fi
+    echo "$n"
+}
+
+# stack_of PATH
+# Print the kernel names of the block devices the filesystem containing
+# PATH is stacked on, including the device itself
+stack_of() {
+    local src dev
+    src="$(findmnt -nvo SOURCE --target "$1" 2>/dev/null)" || return 0
+    case "$src" in
+        /dev/*) ;;
+        *) return 0;;
+    esac
+    dev="$(readlink -f -- "$src")"
+    dev="${dev##*/}"
+    [ -e "/sys/class/block/$dev" ] || return 0
+    _stack_of "/sys/class/block/$dev"
+}
+_stack_of() {
+    local s
+    echo "${1##*/}"
+    for s in "$1"/slaves/*; do
+        [ -e "$s" ] && _stack_of "$s"
+    done
+    return 0
+}
+
+# crypttab_keyfile NAME
+# If /etc/crypttab assigns a key file on the root filesystem to the device
+# NAME, set KEYFILE, KEYFILE_OFFSET and KEYFILE_SIZE and succeed.
+crypttab_keyfile() {
+    local name src key opts o
+    KEYFILE="" KEYFILE_OFFSET="" KEYFILE_SIZE=""
+    [ -r "$CRYPTTAB" ] || return 1
+    while read -r name src key opts; do
+        case "$name" in
+            ""|\#*) continue;;
+        esac
+        [ "$name" = "$1" ] || continue
+        case "${key:-none}" in
+            # no key file, a key on a device, or a key file on another
+            # device (systemd syntax): these are resumed with a passphrase
+            none|-|/dev/*|*:*) return 1;;
+            /*) [ -f "$key" ] || return 1;;
+            *) return 1;;
+        esac
+        KEYFILE="$key"
+        local IFS=","
+        for o in ${opts:-}; do
+            case "$o" in
+                keyfile-offset=*) KEYFILE_OFFSET="${o#*=}";;
+                keyfile-size=*) KEYFILE_SIZE="${o#*=}";;
+            esac
+        done
+        return 0
+    done <"$CRYPTTAB"
+    return 1
+}
+
+# copy_file PATH
+# Copy PATH to the same location in the chroot, dereferencing symlinks
+copy_file() {
+    local dst="$CHROOT_DIR$1"
+    [ -e "$dst" ] && return 0
+    mkdir -p -- "${dst%/*}"
+    cp -L -- "$1" "$dst"
+}
+
+# install_elf BINARY TARGET
+# Copy BINARY to TARGET in the chroot, along with its shared libraries
+install_elf() {
+    local deps a b c d
+    deps="$(ldd "$1")" || return 1
+    if printf '%s\n' "$deps" | grep -q 'not found'; then
+        log_error "missing libraries for $1"
+        return 1
+    fi
+    install -m0755 -- "$1" "$CHROOT_DIR$2"
+    while read -r a b c d; do
+        # "libfoo.so.1 => /usr/lib64/libfoo.so.1 (0x...)"
+        # "/lib64/ld-linux-x86-64.so.2 (0x...)"
+        # "linux-vdso.so.1 (0x...)"
+        if [ "$b" = "=>" ] && [ "${c#/}" != "$c" ]; then
+            copy_file "$c"
+        elif [ "${a#/}" != "$a" ]; then
+            copy_file "$a"
+        fi
+    done <<EOF
+$deps
+EOF
+}
+
+# Prepare a minimal chroot on a ramfs (never swapped out) that contains
+# nothing but cryptsetup-suspend and its libraries. Unlike the Debian version
+# this doesn't unpack the initramfs: Fedora's (dracut) initramfs has no
+# shell helpers to resume devices, and cryptsetup-suspend --resume makes them
+# unnecessary.
+mount_chroot() {
+    local d
+    if [ -d "$CHROOT_DIR" ]; then
+        # left over from a previous run that was killed
+        umount -R -- "$CHROOT_DIR" 2>/dev/null || true
+        rmdir -- "$CHROOT_DIR"
+    fi
+    mkdir -m0700 -- "$CHROOT_DIR"
+    mount -t ramfs -o nodev,mode=0700 ramfs "$CHROOT_DIR"
+    CHROOT_MOUNTED="y"
+
+    mkdir -p -- "$CHROOT_DIR/usr/bin" "$CHROOT_DIR/usr/sbin" \
+        "$CHROOT_DIR/usr/lib" "$CHROOT_DIR/usr/lib64"
+    # mirror the merged-/usr symlinks (/lib64 -> usr/lib64 etc.)
+    for d in bin sbin lib lib64; do
+        if [ -L "/$d" ]; then
+            ln -s -- "$(readlink "/$d")" "$CHROOT_DIR/$d"
+        fi
+    done
+
+    install_elf "$SUSPEND_BIN" /cryptsetup-suspend
+    if [ -f /etc/ld.so.cache ]; then
+        copy_file /etc/ld.so.cache
+    fi
+
+    for d in dev proc run sys; do
+        mkdir -m0755 -- "$CHROOT_DIR/$d"
+    done
+    mount -t devtmpfs -o noexec,nosuid,mode=0755 devtmpfs "$CHROOT_DIR/dev"
+    mount -t proc -o nodev,noexec,nosuid proc "$CHROOT_DIR/proc"
+    mount -t ramfs -o nodev,noexec,nosuid,mode=0755 ramfs "$CHROOT_DIR/run"
+    mount -t sysfs -o nodev,noexec,nosuid sysfs "$CHROOT_DIR/sys"
+    # libcryptsetup's locking directory
+    mkdir -m0700 -- "$CHROOT_DIR/run/cryptsetup"
+
+    # remount read-only, private and unbindable
+    mount -o remount,ro --make-rprivate --make-runbindable "$CHROOT_DIR"
+}
+
+umount_chroot() {
+    if [ -n "${CHROOT_MOUNTED-}" ]; then
+        umount -R -- "$CHROOT_DIR"
+        rmdir -- "$CHROOT_DIR"
+    fi
+}
+
+CGROUP_FREEZER=
+freeze_cgroup() {
+    local c="$1" v
+    # freeze cgroup if non-frozen
+    if [ -f "$c" ] && v="$(cat <"$c")" && [ "$v" -eq 0 ]; then
+        echo 1 >"$c"
+        CGROUP_FREEZER="$c${CGROUP_FREEZER:+" $CGROUP_FREEZER"}"
+    fi
+}
+freeze_cgroups() {
+    local mycgroup c
+
+    # freeze all machines/containers and user cgroups
+    freeze_cgroup "$hierarchy/machine.slice/cgroup.freeze"
+    freeze_cgroup "$hierarchy/user.slice/cgroup.freeze"
+
+    # get my second level cgroup
+    mycgroup="$(grep -m1 "^0::" /proc/self/cgroup | cut -sd/ -f3)"
+
+    # freeze all system cgroups except ours and systemd-suspend
+    for c in "$hierarchy"/system.slice/*/cgroup.freeze; do
+        if  [ "$c" != "$hierarchy/system.slice/$mycgroup/cgroup.freeze" ] && \
+                [ "${c#"$hierarchy/system.slice/systemd-suspend."}" = "$c" ]; then
+            freeze_cgroup "$c"
+        fi
+    done
+
+    # freeze systemd itself
+    freeze_cgroup "$hierarchy/init.scope/cgroup.freeze"
+}
+
+thaw_cgroups() {
+    local c
+    for c in $CGROUP_FREEZER; do
+        echo 0 >"$c"
+    done
+    CGROUP_FREEZER=
+}
+
+# resume_later NAME
+# Resume a device whose key file lives on the (now resumed) root filesystem,
+# falling back to a passphrase prompt
+resume_later() {
+    local name="$1"
+    if crypttab_keyfile "$name"; then
+        if cryptsetup luksResume --key-file "$KEYFILE" \
+                ${KEYFILE_OFFSET:+--keyfile-offset "$KEYFILE_OFFSET"} \
+                ${KEYFILE_SIZE:+--keyfile-size "$KEYFILE_SIZE"} -- "$name"; then
+            log info "resumed LUKS device $name using key file $KEYFILE"
+            return 0
+        fi
+        log_error "$name: couldn't resume with key file $KEYFILE"
+    fi
+    resume_interactive "$name"
+}
+
+# resume_interactive NAME
+# Loop until the device is resumed, prompting on the terminal
+resume_interactive() {
+    while is_suspended "$1"; do
+        cryptsetup luksResume -- "$1" || sleep 1
+    done
+}
+
+# is_suspended NAME
+is_suspended() {
+    local k s
+    for k in /sys/block/dm-*; do
+        read -r s 2>/dev/null <"$k/dm/name" || continue
+        if [ "$s" = "$1" ]; then
+            read -r s <"$k/dm/suspended" || return 1
+            [ "$s" = "1" ]
+            return
+        fi
+    done
+    return 1
+}
+
+clean_up() {
+    # we always want to run through the whole cleanup
+    set +e
+
+    # thaw all frozen cgroups
+    thaw_cgroups
+
+    # Run post-suspend scripts
+    if [ -n "${PRE_HOOKS_RUN-}" ]; then
+        run_dir post suspend
+    fi
+
+    umount_chroot
+
+    # unlock sessions
+    if [ "$UNLOCK_SESSIONS" = "true" ]; then
+        loginctl unlock-sessions
+    fi
+}
+
+## Main script
+
+if [ "$(id -u)" -ne 0 ]; then
+    log_error "must be run as root"
+    exit 1
+fi
+
+# check unified cgroups hierarchy
+# https://github.com/systemd/systemd/blob/master/docs/CGROUP_DELEGATION.md
+if [ -d /sys/fs/cgroup/system.slice ]; then
+    hierarchy="/sys/fs/cgroup"
+elif [ -d /sys/fs/cgroup/unified/system.slice ]; then
+    # hybrid cgroup hierarchy
+    hierarchy="/sys/fs/cgroup/unified"
+else
+    log_error "No unified cgroups hierarchy"
+    exit 1
+fi
+
+# check that not run as user
+# XXX: We should catch also cases where libpam-systemd is not installed
+if grep -Eq '^[0-9]+:[^:]*:/user\.slice/' /proc/self/cgroup; then
+    log_error "Don't run this script as user"
+    exit 1
+fi
+
+read_config
+
+# populate the list of active LUKS devices, sorted such that devices stacked
+# on top of other LUKS devices come first (they are suspended first and
+# resumed last)
+SORTED=""
+for k in /sys/block/dm-*; do
+    [ -e "$k" ] || continue
+    k="${k##*/}"
+    read -r name <"/sys/block/$k/dm/name"
+    read -r uuid 2>/dev/null <"/sys/block/$k/dm/uuid" || uuid=""
+    case "$uuid" in
+        CRYPT-LUKS1-*|CRYPT-LUKS2-*) ;;
+        CRYPT-SUBDEV-*|"") continue;;
+        CRYPT-*)
+            log warning "$name: unable to suspend non-LUKS device, its key stays in memory"
+            continue;;
+        *) continue;;
+    esac
+    read -r s <"/sys/block/$k/dm/suspended"
+    if [ "$s" = "1" ]; then
+        log warning "$name: already suspended, leaving it alone"
+        continue
+    fi
+    SORTED="$SORTED$(luks_below "/sys/block/$k") $name
+"
+done
+ACTIVE_DEVICES="$(printf '%s' "$SORTED" | sort -rn -k1,1 | cut -d' ' -f2-)"
+
+if [ -z "$ACTIVE_DEVICES" ]; then
+    log info "No active LUKS devices, using the regular systemd-sleep"
+    exec "$SYSTEMD_SLEEP_BIN" suspend
+fi
+
+# Devices with a key file on the root filesystem (/etc/crypttab) are resumed
+# with that key file once the root filesystem is back, like the Debian
+# version resumes devices that aren't in the initramfs. Devices that / or
+# /usr or the key file itself depend on are always resumed with a passphrase.
+NEEDED="$(stack_of /; stack_of /usr)"
+LATER=""
+for name in $ACTIVE_DEVICES; do
+    if crypttab_keyfile "$name"; then
+        dev="$(readlink -f "/dev/mapper/$name")"
+        dev="${dev##*/}"
+        if ! printf '%s\n' "$NEEDED" "$(stack_of "$KEYFILE")" | grep -qx -- "$dev"; then
+            LATER="${LATER:+"$LATER "}$name"
+        fi
+    fi
+done
+
+# always thaw cgroups, run post hooks and unmount the chroot at the end
+trap clean_up EXIT
+trap 'exit 1' HUP INT TERM
+
+# The kernel crypto API is used to decrypt the keyslots on resume. Make sure
+# its modules are loaded now, they can't be loaded from the suspended disk.
+modprobe -q -a af_alg algif_skcipher algif_hash 2>/dev/null || true
+
+mount_chroot
+
+# Run pre-suspend scripts
+PRE_HOOKS_RUN="y"
+run_dir pre suspend
+
+# freeze all cgroups but us
+freeze_cgroups
+
+# No longer fail in case of errors
+set +e
+
+# libdevmapper must not wait for udev, which is frozen until clean_up
+DM_DISABLE_UDEV=1
+export DM_DISABLE_UDEV
+
+# build the argument list
+# XXX like in the Debian version, device names must not contain whitespace
+# (which crypttab(5) doesn't allow anyway)
+set -- --resume
+for name in $LATER; do
+    set -- "$@" --no-resume "$name"
+done
+# shellcheck disable=SC2086
+set -- "$@" -- $ACTIVE_DEVICES
+
+log info "suspending LUKS devices: $(echo $ACTIVE_DEVICES)"
+
+# change into the ramfs: suspend active luks devices and system, then ask
+# for passphrases and resume all devices except those in $LATER.
+chroot "$CHROOT_DIR" /cryptsetup-suspend "$@"
+rc=$?
+
+# resume the remaining devices (key file on the root filesystem)
+for name in $LATER; do
+    resume_later "$name"
+done
+
+# last resort, e.g. if cryptsetup-suspend crashed: devices left suspended
+# would block everything that accesses them
+for name in $ACTIVE_DEVICES; do
+    if is_suspended "$name"; then
+        log_error "$name is still suspended"
+        resume_interactive "$name"
+    fi
+done
+
+if [ $rc -ne 0 ]; then
+    log_error "cryptsetup-suspend exited with status $rc"
+fi
+exit $rc
