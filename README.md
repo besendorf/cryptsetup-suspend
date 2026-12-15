@@ -103,8 +103,8 @@ cryptsetup shell helpers (`/lib/cryptsetup/functions`, `askpass`), so:
 - **The memory reservation for the Argon2 PBKDF is now really allocated.** The
   Debian program passes a size in KiB to `malloc()`, which takes bytes, so it
   only reserves 1/1024 of the intended amount. The port reserves the full
-  amount and releases it right before resuming the devices. This should also
-  be reported to Debian.
+  amount and releases it right before resuming the devices. Reported to
+  Debian as [#1156923](https://bugs.debian.org/1156923).
 - **The kernel crypto API modules** (`af_alg`, `algif_skcipher`,
   `algif_hash`) are loaded before suspending, since they can't be loaded from
   the suspended disk when the keyslots are decrypted. (Fedora's kernel has
@@ -218,7 +218,10 @@ QEMU notes:
   `-global ICH9-LPC.disable_s3=0`.
 - `-global ICH9-LPC.noreboot=on` is needed: waking from S3 resets the ICH9
   chipset (see the next point), and its TCO watchdog then resets the VM about
-  a minute after every wakeup, with or without this package.
+  a minute after every wakeup, with or without this package. This is QEMU
+  issue [#3505](https://gitlab.com/qemu-project/qemu/-/work_items/3505): it
+  started with QEMU 10.2, where the watchdog's "No Reboot" bit defaults to
+  off.
 - Only the first suspend after boot works (QEMU 11.1.3 with its SeaBIOS).
   After waking up from S3, the firmware doesn't restore the ACPI PM I/O base
   (`PMBASE`, 0x40) and ACPI enable bit (`ACPI_CNTL`, 0x44) in the ICH9 LPC
@@ -226,7 +229,8 @@ QEMU notes:
   its PM1 registers: the next suspend returns after a few milliseconds and
   poweroff ends in a kernel panic, with or without this package. A reboot
   sets them up again, so `run-test.sh` reboots the VM before each suspend.
-  This is not reported to QEMU/SeaBIOS yet.
+  Probably the same cause as #3505, but that issue only describes the
+  watchdog reset.
 
 ## Known limitations
 
