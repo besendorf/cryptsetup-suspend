@@ -134,4 +134,25 @@ check_lock default yes
 check_lock unlock no
 if (check_lock default no) 2>/dev/null; then fail "default session unlocked"; fi
 if (check_lock unlock yes) 2>/dev/null; then fail "unlock unsuccessful"; fi
+
+# Test the guest probe without needing real mounts or a read-only disk.
+mkdir bin volume
+cat >bin/mountpoint <<'EOF'
+#!/bin/sh
+test "$2" = volume
+EOF
+chmod +x bin/mountpoint
+probe_mounts() {
+    PATH="$PWD/bin:$PATH" sh "$src/tests/vm/guest-filesystems.sh" "$@" >report 2>&1
+}
+probe_mounts volume || fail "writable filesystem"
+if probe_mounts volume missing; then fail "missing mount accepted"; fi
+printf '%s\n' '#!/bin/sh' 'exit 1' >bin/sync
+chmod +x bin/sync
+if probe_mounts volume; then fail "sync failure ignored"; fi
+[ -z "$(ls -A volume)" ] || fail "probe left behind"
+rm bin/sync
+printf '%s\n' '#!/bin/sh' 'echo volume' >bin/mktemp
+chmod +x bin/mktemp
+if probe_mounts volume; then fail "write failure ignored"; fi
 echo "Suspend, recovery and VM assertion checks passed"

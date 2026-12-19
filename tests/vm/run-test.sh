@@ -150,15 +150,16 @@ locked_cycle() {
     sleep 5
     vm screenshot "$DIR/vt8-$1-after.png"
 
+    mounts=/
+    if [ "$EXTRA_DEVICES" = y ]; then
+        mounts="$mounts /mnt/csp-pass /mnt/csp-keyed /mnt/csp-container"
+    fi
+    vm ssh "sh -s -- $mounts" <"$HERE/guest-filesystems.sh" || fail "filesystem check failed"
     vm ssh 'set -e
         dmsetup info -c -o name,suspended
         if dmsetup info -c --noheadings -o suspended | grep -q Suspended; then
             echo "a device is still suspended"; exit 1
         fi
-        for m in / /mnt/csp-pass /mnt/csp-keyed /mnt/csp-container; do
-            if mountpoint -q "$m"; then echo test >"$m/after-resume" && sync && rm "$m/after-resume"; fi
-        done
-        echo "all filesystems writable"
         # the wrapper logs with systemd-cat, the program to /dev/kmsg: both
         # end up in the journal with the identifier cryptsetup-suspend
         echo "--- journal:"; journalctl -b -o short-monotonic -t cryptsetup-suspend
