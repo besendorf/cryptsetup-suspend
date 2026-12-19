@@ -74,41 +74,6 @@ run_dir() {
     return 0
 }
 
-# is_luks KERNELNAME
-# Succeeds if KERNELNAME (e.g. dm-0) is an active LUKS dm-crypt mapping
-is_luks() {
-    local uuid
-    read -r uuid 2>/dev/null <"/sys/block/$1/dm/uuid" || return 1
-    case "$uuid" in
-        CRYPT-LUKS1-*|CRYPT-LUKS2-*) return 0;;
-    esac
-    return 1
-}
-
-# luks_below SYSFSDIR
-# Print the number of LUKS devices the block device SYSFSDIR is stacked on
-luks_below() {
-    local s n=0 f
-    for s in "$1"/slaves/*; do
-        [ -e "$s" ] || continue
-        if is_luks "${s##*/}"; then
-            n=$((n+1))
-        fi
-        n=$((n + $(luks_below "$s")))
-    done
-    # a loop device depends on the devices holding its backing file, e.g.
-    # a LUKS container file on an encrypted root filesystem
-    if [ -r "$1/loop/backing_file" ]; then
-        read -r f <"$1/loop/backing_file"
-        for s in $(stack_of "$f"); do
-            if is_luks "$s"; then
-                n=$((n+1))
-            fi
-        done
-    fi
-    echo "$n"
-}
-
 # stack_of PATH
 # Print the kernel names of the block devices the filesystem containing
 # PATH is stacked on, including the device itself
@@ -125,11 +90,16 @@ stack_of() {
     _stack_of "/sys/class/block/$dev"
 }
 _stack_of() {
-    local s
+    local s f
     echo "${1##*/}"
     for s in "$1"/slaves/*; do
         [ -e "$s" ] && _stack_of "$s"
     done
+    # A loop device also depends on the filesystem holding its backing file.
+    if [ -r "$1/loop/backing_file" ]; then
+        read -r f <"$1/loop/backing_file"
+        stack_of "$f"
+    fi
     return 0
 }
 
@@ -163,6 +133,63 @@ crypttab_keyfile() {
         return 0
     done <"$CRYPTTAB"
     return 1
+}
+
+# Build the resume order while all mounts and key files are accessible.
+# Each tsort pair puts a prerequisite before its consumer. Only kernel
+# names enter the graph, never arbitrary paths or mapper names.
+plan_devices() {
+    local needed k name deps keydeps parent edges="" keyed="" deferred=""
+    local order early=""
+    needed="$(stack_of /; stack_of /usr; stack_of /etc)"
+    for k in $MAPPINGS; do
+        read -r name <"/sys/block/$k/dm/name"
+        deps="$(_stack_of "/sys/block/$k")"
+        if ! printf '%s\n' "$needed" | grep -Fxq -- "$k" && crypttab_keyfile "$name"; then
+            keydeps="$(stack_of "$KEYFILE")"
+            if ! printf '%s\n' "$keydeps" | grep -Fxq -- "$k"; then
+                keyed="$keyed $k"
+                deps="$deps $keydeps"
+            fi
+        fi
+        # The self-pair includes independent mappings in the sort.
+        for parent in $deps; do
+            case " $MAPPINGS " in
+                *" $parent "*) edges="$edges$parent $k
+";;
+            esac
+        done
+    done
+    if ! order="$(printf '%s' "$edges" | tsort)"; then
+        log_error "cannot order LUKS devices and key files"
+        return 1
+    fi
+
+    # A passphrase device above a deferred mapping must also wait for
+    # the host, even though it doesn't have a key file of its own.
+    LATER="" KEYED=""
+    for k in $order; do
+        read -r name <"/sys/block/$k/dm/name"
+        case " $keyed " in
+            *" $k "*) KEYED="$KEYED $name"; deferred="$deferred $k";;
+            *)
+                for parent in $deferred; do
+                    if printf '%s' "$edges" | grep -Fxq -- "$parent $k"; then
+                        deferred="$deferred $k"
+                        break
+                    fi
+                done;;
+        esac
+        case " $deferred " in
+            *" $k "*) LATER="$LATER $name";;
+            *) early="$early $name";;
+        esac
+    done
+    RESUME_ORDER="$early $LATER"
+    ACTIVE_DEVICES=""
+    for name in $RESUME_ORDER; do
+        ACTIVE_DEVICES="$name${ACTIVE_DEVICES:+ $ACTIVE_DEVICES}"
+    done
 }
 
 # copy_file PATH
@@ -319,12 +346,11 @@ is_suspended() {
     for k in /sys/block/dm-*; do
         read -r s 2>/dev/null <"$k/dm/name" || continue
         if [ "$s" = "$1" ]; then
-            read -r s <"$k/dm/suspended" || return 1
-            [ "$s" = "1" ]
-            return
+            read -r s <"$k/dm/suspended" || return 2
+            case "$s" in 1) return 0;; 0) return 1;; *) return 2;; esac
         fi
     done
-    return 1
+    return 2
 }
 
 clean_up() {
@@ -340,11 +366,6 @@ clean_up() {
     fi
 
     umount_chroot
-
-    # unlock sessions
-    if [ "$UNLOCK_SESSIONS" = "true" ]; then
-        loginctl unlock-sessions
-    fi
 }
 
 ## Main script
@@ -375,10 +396,8 @@ fi
 
 read_config
 
-# populate the list of active LUKS devices, sorted such that devices stacked
-# on top of other LUKS devices come first (they are suspended first and
-# resumed last)
-SORTED=""
+# Collect active LUKS mappings.
+MAPPINGS=""
 for k in /sys/block/dm-*; do
     [ -e "$k" ] || continue
     k="${k##*/}"
@@ -397,31 +416,15 @@ for k in /sys/block/dm-*; do
         log warning "$name: already suspended, leaving it alone"
         continue
     fi
-    SORTED="$SORTED$(luks_below "/sys/block/$k") $name
-"
+    MAPPINGS="$MAPPINGS $k"
 done
-ACTIVE_DEVICES="$(printf '%s' "$SORTED" | sort -rn -k1,1 | cut -d' ' -f2-)"
 
-if [ -z "$ACTIVE_DEVICES" ]; then
+if [ -z "$MAPPINGS" ]; then
     log info "No active LUKS devices, using the regular systemd-sleep"
     exec "$SYSTEMD_SLEEP_BIN" suspend
 fi
 
-# Devices with a key file on the root filesystem (/etc/crypttab) are resumed
-# with that key file once the root filesystem is back, like the Debian
-# version resumes devices that aren't in the initramfs. Devices that / or
-# /usr or the key file itself depend on are always resumed with a passphrase.
-NEEDED="$(stack_of /; stack_of /usr)"
-LATER=""
-for name in $ACTIVE_DEVICES; do
-    if crypttab_keyfile "$name"; then
-        dev="$(readlink -f "/dev/mapper/$name")"
-        dev="${dev##*/}"
-        if ! printf '%s\n' "$NEEDED" "$(stack_of "$KEYFILE")" | grep -qx -- "$dev"; then
-            LATER="${LATER:+"$LATER "}$name"
-        fi
-    fi
-done
+plan_devices
 
 # always thaw cgroups, run post hooks and unmount the chroot at the end
 trap clean_up EXIT
@@ -457,28 +460,43 @@ done
 # shellcheck disable=SC2086
 set -- "$@" -- $ACTIVE_DEVICES
 
-log info "suspending LUKS devices: $(echo $ACTIVE_DEVICES)"
+log info "suspending LUKS devices: $ACTIVE_DEVICES"
 
 # change into the ramfs: suspend active luks devices and system, then ask
 # for passphrases and resume all devices except those in $LATER.
-chroot "$CHROOT_DIR" /cryptsetup-suspend "$@"
+auth="$(chroot "$CHROOT_DIR" /cryptsetup-suspend "$@")"
 rc=$?
 
-# resume the remaining devices (key file on the root filesystem)
-for name in $LATER; do
-    resume_later "$name"
-done
-
-# last resort, e.g. if cryptsetup-suspend crashed: devices left suspended
-# would block everything that accesses them
-for name in $ACTIVE_DEVICES; do
+# Recover only mappings actually suspended, including on partial failure.
+# Keep the same lower-first order for normal resume and emergency recovery.
+for name in $RESUME_ORDER; do
     if is_suspended "$name"; then
-        log_error "$name is still suspended"
-        resume_interactive "$name"
+        case " $LATER " in
+            *" $name "*) ;;
+            *) log_error "$name is still suspended"; rc=1;;
+        esac
+        case " $KEYED " in
+            *" $name "*) resume_later "$name";;
+            *) resume_interactive "$name";;
+        esac
+        is_suspended "$name"
+        [ "$?" -eq 1 ] || rc=1
+    elif [ "$?" -ne 1 ]; then
+        log_error "couldn't verify state of $name"
+        rc=1
     fi
 done
 
-if [ $rc -ne 0 ]; then
-    log_error "cryptsetup-suspend exited with status $rc"
+if [ "$rc" -ne 0 ]; then
+    log_error "cryptsetup-suspend failed with status $rc"
+    exit "$rc"
 fi
-exit $rc
+
+# Only a completed cycle with a verified interactive passphrase may
+# unlock sessions. The EXIT trap also runs on setup errors and signals.
+trap - EXIT
+clean_up
+if [ "$UNLOCK_SESSIONS" = true ] && [ "$auth" = authenticated ]; then
+    loginctl unlock-sessions
+fi
+exit 0

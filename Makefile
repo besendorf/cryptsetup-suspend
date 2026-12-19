@@ -48,6 +48,9 @@ check: src/cryptsetup-suspend-wrapper
 	sh -n src/cryptsetup-suspend-wrapper
 	for f in tests/vm/*.sh; do sh -n "$$f" || exit 1; done
 	@if command -v shellcheck >/dev/null; then shellcheck -s sh -e SC3043 src/cryptsetup-suspend-wrapper; fi
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	    $(CC) $(CPPFLAGS) $(CFLAGS) $(WARNFLAGS) $(CRYPTSETUP_CFLAGS) -o "$$tmp/helper" tests/helper.c $(LDFLAGS) $(CRYPTSETUP_LIBS); \
+	    sh tests/check.sh "$$tmp"
 
 install: all
 	install -D -m0755 src/cryptsetup-suspend $(DESTDIR)$(LIBEXECDIR)/cryptsetup-suspend

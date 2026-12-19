@@ -39,6 +39,11 @@ A device that has a key file on the root filesystem in
 .I /etc/crypttab
 is resumed with that key file once the root filesystem is available again;
 all other devices are resumed with a passphrase.
+Devices needed for /, /usr, /etc or their own key file always require a
+passphrase. Devices above a key-file device wait for it to resume first.
+.PP
+If device preparation or suspension fails, the system stays awake.
+Recovering devices already suspended can require passphrases.
 .SH SECURITY ASPECTS
 Suspending LUKS devices basically means to remove the corresponding
 encryption keys from system memory.
@@ -94,7 +99,9 @@ If set to
 .BR \(dqtrue\(dq ,
 run
 .B loginctl unlock-sessions
-after resume, so the passphrase prompt is the only one.
+only when suspend and resume succeed and the helper has verified at
+least one passphrase. This requests unlocking all sessions, including
+those locked before suspend.
 .PP
 Executables in
 .I @SYSTEMDUTILDIR@/system-sleep/
@@ -134,8 +141,8 @@ Run
 .B cryptsetup-suspend \-\-resume
 in the chroot.
 .IP 5. 4
-Resume the devices with a key file on the root filesystem outside the
-chroot.
+Resume devices with key files and their dependants outside the chroot,
+in dependency order.
 .IP 6. 4
 Thaw the cgroups, run the post-suspend scripts and remove the chroot.
 .RE

@@ -39,13 +39,15 @@ Install the package and suspend as usual: from the desktop, by closing the
 lid or with `systemctl suspend`. On wakeup the
 screen switches to virtual terminal 8 and asks for the passphrase of each
 suspended LUKS device. Devices with a key file in `/etc/crypttab` are
-resumed with it, without a prompt (unless `/`, `/usr` or the key file is
+resumed with it, without a prompt (unless `/`, `/usr`, `/etc` or the key file is
 stored on that device). Then the display returns to the desktop.
 
 The desktop's own lock screen still comes up after that, so you may have to
 unlock twice. To skip it, set `UNLOCK_SESSIONS="true"` in
-`/etc/cryptsetup-suspend.conf`; the wrapper then unlocks all sessions after
-resume (`loginctl unlock-sessions`). This was tested with GNOME and
+`/etc/cryptsetup-suspend.conf`. The wrapper then requests that all sessions
+unlock (`loginctl unlock-sessions`) only after a successful suspend and
+resume with at least one passphrase verified by the helper. A key-file-only
+resume leaves sessions locked. This was tested with GNOME and
 xfce4-screensaver.
 
 ## How it works
@@ -61,11 +63,16 @@ A drop-in for `systemd-suspend.service` replaces `systemd-sleep` with
 4. runs `cryptsetup-suspend --resume` in the chroot, which `luksSuspend`s the
    devices, writes `mem` to `/sys/power/state` and, after wakeup, prompts for
    the passphrases and resumes the devices;
-5. resumes devices that have a key file on the root filesystem in
-   `/etc/crypttab`, using that key file;
+5. resumes devices with key files and any devices stacked on them in
+   dependency order, prompting for passphrases where needed;
 6. thaws the cgroups, runs the post hooks and removes the chroot.
 
 See `man 7 cryptsetup-suspend`.
+
+If a header cannot be loaded or the dependencies form a cycle, the
+operation stops before suspending any mapping. If suspending a device
+fails, the machine stays awake and the wrapper and helper recover the
+devices already suspended. Recovery can still require passphrases.
 
 ## Differences from the Debian version
 
@@ -89,7 +96,7 @@ cryptsetup shell helpers (`/lib/cryptsetup/functions`, `askpass`), so:
 - **Key file devices**: Debian resumes devices that aren't in the initramfs
   with their crypttab settings after the root filesystem is back. The port
   does that for devices with a key file in `/etc/crypttab`, unless `/`,
-  `/usr` or the key file itself is stored on that device.
+  `/usr`, `/etc` or the key file itself is stored on that device.
 - **`PrivateMounts=yes`** in the drop-in keeps the chroot's mounts out of the
   host's mount namespace. The `system-shutdown` cleanup script and the
   `KEEP_INITRAMFS` setting are gone; building the chroot takes well under a
@@ -109,9 +116,10 @@ cryptsetup shell helpers (`/lib/cryptsetup/functions`, `askpass`), so:
   `algif_hash`) are loaded before suspending, since they can't be loaded from
   the suspended disk when the keyslots are decrypted. (Fedora's kernel has
   them built in; this is for other kernel configurations.)
-- **Stacking order** comes from sysfs (`slaves`, and the backing file of loop
-  devices), so a LUKS container file on an encrypted root filesystem is
-  suspended before the root device and resumed after it.
+- **Stacking order** comes from sysfs (`slaves` and loop backing files)
+  and the filesystems holding key files. The wrapper uses `tsort` from
+  coreutils to order devices so that a LUKS container on encrypted storage
+  is suspended before that storage and resumed after it.
 - **Messages also go to `/dev/kmsg`**, so they show up in the journal after
   resume (`journalctl -t cryptsetup-suspend`), although journald is frozen
   while the program runs.
@@ -130,7 +138,11 @@ sudo make install
 
 Build dependencies: a C compiler, `make`, `pkg-config` and
 `cryptsetup-devel`. Runtime dependencies: `cryptsetup`, `kbd` (for `openvt`),
-`util-linux`, `glibc-common` (for `ldd`), `kmod` and systemd.
+`coreutils`, `util-linux`, `glibc-common` (for `ldd`), `kmod` and systemd.
+
+`make check` exercises failure recovery, prompt handling, device ordering
+and VM assertions with temporary files and simulated devices. It needs no
+root privileges or VM.
 
 To build and install the RPM on Fedora (needs `rpm-build` besides the build
 dependencies):

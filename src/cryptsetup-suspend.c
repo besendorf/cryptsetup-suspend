@@ -203,21 +203,21 @@ static int write_all(int fd, const char *s) {
 /* Prompt for a passphrase on the terminal with echo disabled.
  * Returns the passphrase length or -1 on EOF/error. */
 static ssize_t read_passphrase(int in, int out, const char *prompt, char *buf, size_t size) {
-    struct termios old, noecho;
-    bool restore = false;
+    struct termios old, noecho, actual;
     ssize_t ret = -1;
     size_t len = 0;
     bool too_long = false;
 
-    if (isatty(in) && tcgetattr(in, &old) == 0) {
-        noecho = old;
-        noecho.c_lflag &= ~ECHO;
-        noecho.c_lflag |= ICANON | ECHONL;
-        /* discard whatever was typed before the prompt was shown,
-         * e.g. the key press that woke up the system */
-        if (tcsetattr(in, TCSAFLUSH, &noecho) == 0)
-            restore = true;
-    }
+    if (tcgetattr(in, &old) < 0)
+        goto failed;
+    noecho = old;
+    noecho.c_lflag &= ~ECHO;
+    noecho.c_lflag |= ICANON | ECHONL;
+    /* Discard the wakeup key. tcsetattr can succeed after applying only
+     * some changes, so verify echo is off before displaying the prompt. */
+    if (tcsetattr(in, TCSAFLUSH, &noecho) < 0 ||
+            tcgetattr(in, &actual) < 0 || (actual.c_lflag & ECHO))
+        goto out;
 
     if (write_all(out, prompt) < 0)
         goto out;
@@ -240,11 +240,10 @@ static ssize_t read_passphrase(int in, int out, const char *prompt, char *buf, s
     }
 
 out:
-    if (restore)
-        tcsetattr(in, TCSAFLUSH, &old);
-    else
-        write_all(out, "\n");
+    if (tcsetattr(in, TCSAFLUSH, &old) < 0)
+        logmsg("couldn't restore terminal settings: %s", strerror(errno));
 
+failed:
     if (too_long) {
         write_all(out, "Passphrase too long.\n");
         ret = -1;
@@ -254,19 +253,28 @@ out:
     return ret;
 }
 
+/* A successful crypt_init_by_name can still mean an unreadable header. */
+static bool init_luks(struct crypt_device **cd, const char *name) {
+    if (crypt_init_by_name(cd, name) < 0)
+        return false;
+    const char *type = crypt_get_type(*cd);
+    return type && (!strcmp(type, CRYPT_LUKS1) || !strcmp(type, CRYPT_LUKS2));
+}
+
 /* Prompt for the passphrase of a suspended LUKS device and resume it.
+ * Return true only if we actually authenticated a passphrase.
  * Loops until the device is resumed: the system is unusable as long as
  * (for instance) the root filesystem device remains suspended. */
-static void resume_device(const char *name, int tty_in, int tty_out, char *pass) {
+static bool resume_device(const char *name, int tty_in, int tty_out, char *pass) {
     for (;;) {
         struct crypt_device *cd = NULL;
         struct crypt_active_device cad;
         char prompt[512];
         int r;
 
-        r = crypt_init_by_name(&cd, name);
-        if (r < 0) {
-            logmsg("couldn't init LUKS device %s: %s", name, strerror(-r));
+        if (!init_luks(&cd, name)) {
+            logmsg("couldn't load LUKS header for %s", name);
+            crypt_free(cd);
             sleep(RETRY_DELAY);
             continue;
         }
@@ -275,7 +283,7 @@ static void resume_device(const char *name, int tty_in, int tty_out, char *pass)
                 !(cad.flags & CRYPT_ACTIVATE_SUSPENDED)) {
             /* resumed by someone else already */
             crypt_free(cd);
-            return;
+            return false;
         }
 
         snprintf(prompt, sizeof(prompt), "Enter passphrase to resume %s (%s): ",
@@ -293,7 +301,7 @@ static void resume_device(const char *name, int tty_in, int tty_out, char *pass)
 
         if (r >= 0) {
             logmsg("resumed LUKS device %s", name);
-            return;
+            return true;
         } else if (r == -EPERM) {
             logmsg("No key available with this passphrase for %s", name);
         } else {
@@ -397,8 +405,8 @@ int main(int argc, char *argv[]) {
     uint64_t argon2i_max_memory_kb = 0;
     for (int i = 0; i < d_size; i++) {
         struct crypt_device *cd = NULL;
-        if (crypt_init_by_name(&cd, devices[i].name)) {
-            warnx("couldn't init LUKS device %s", devices[i].name);
+        if (!init_luks(&cd, devices[i].name)) {
+            warnx("couldn't load LUKS header for %s", devices[i].name);
             rv = EXIT_FAILURE;
         } else if (strcmp(crypt_get_type(cd), CRYPT_LUKS2) == 0) {
             /* Only LUKS2 devices may use argon2i PBKDF */
@@ -419,6 +427,8 @@ int main(int argc, char *argv[]) {
         }
         crypt_free(cd);
     }
+    if (rv != 0)
+        return rv;
 
     /* Add some more memory to be on the safe side
      * TODO: find a reasonable value */
@@ -469,22 +479,25 @@ int main(int argc, char *argv[]) {
 
     for (int i = 0; i < d_size; i++) {
         struct crypt_device *cd = NULL;
-        if (crypt_init_by_name(&cd, devices[i].name) || crypt_suspend(cd, devices[i].name)) {
+        if (!init_luks(&cd, devices[i].name) || crypt_suspend(cd, devices[i].name)) {
             logmsg("couldn't suspend LUKS device %s", devices[i].name);
+            crypt_free(cd);
             rv = EXIT_FAILURE;
-        } else {
-            devices[i].suspended = true;
-            logmsg("suspended LUKS device %s", devices[i].name);
+            break;
         }
+        devices[i].suspended = true;
+        logmsg("suspended LUKS device %s", devices[i].name);
         crypt_free(cd);
     }
 
-    logmsg("Sleeping...");
-    int r = sysfs_write(SYSFS_POWER_STATE, "mem");
-    if (r < 0) {
-        /* Don't bail out: the devices are suspended and must be resumed. */
-        logmsg("couldn't write to %s: %s", SYSFS_POWER_STATE, strerror(-r));
-        rv = EXIT_FAILURE;
+    /* A partial suspension must go straight to recovery, never to sleep. */
+    if (rv == 0) {
+        logmsg("Sleeping...");
+        int r = sysfs_write(SYSFS_POWER_STATE, "mem");
+        if (r < 0) {
+            logmsg("couldn't write to %s: %s", SYSFS_POWER_STATE, strerror(-r));
+            rv = EXIT_FAILURE;
+        }
     }
     logmsg("Resuming...");
 
@@ -497,10 +510,14 @@ int main(int argc, char *argv[]) {
         munmap(reserve, reserve_len);
 
         /* Resume in reverse order of suspension: lower devices first */
+        bool authenticated = false;
         for (int i = d_size - 1; i >= 0; i--) {
             if (devices[i].suspended && devices[i].resume)
-                resume_device(devices[i].name, tty_in, tty_out, pass);
+                authenticated |= resume_device(devices[i].name, tty_in, tty_out, pass);
         }
+        /* The wrapper captures stdout. Never signal success on rollback. */
+        if (rv == 0 && authenticated)
+            puts("authenticated");
     }
 
     return rv;
